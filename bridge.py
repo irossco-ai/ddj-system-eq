@@ -44,7 +44,7 @@ from winproc import running_process_names
 APP_NAME = "DDJBridge"
 LEGACY_APP_NAME = "DDJ200Bridge"       # name up to v1.6.x; settings are migrated on first start
 LEGACY_INCLUDE_FILE = "ddj200.txt"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 _LOCAL = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
 APP_DIR = _LOCAL / APP_NAME
 LEGACY_APP_DIR = _LOCAL / LEGACY_APP_NAME
@@ -1215,13 +1215,52 @@ def run_tray(bridge: Bridge) -> None:
     )
     bridge.on_state = refresh
 
+    # ---- icon keeper ------------------------------------------------------ #
+    # Windows can drop a tray icon while the app keeps running (the taskbar is
+    # rebuilt - explorer restart, ExplorerPatcher, display changes - and the
+    # re-add races with it; pystray ignores the failure). So every few seconds
+    # ask the shell whether it still has our icon and put it back if not. A
+    # second launch of the app signals the same event, which also pops a
+    # balloon so "I started it and nothing happened" has an answer.
+    keeper_stop = threading.Event()
+
+    def icon_registered() -> bool:
+        from pystray._util import win32
+        return bool(win32.Shell_NotifyIcon(win32.NIM_MODIFY, win32.NOTIFYICONDATAW(
+            cbSize=ctypes.sizeof(win32.NOTIFYICONDATAW), hWnd=icon._hwnd, hID=id(icon), uFlags=0)))
+
+    def keeper():
+        k32 = ctypes.windll.kernel32
+        while not keeper_stop.is_set():
+            poked = False
+            if _show_event:
+                poked = k32.WaitForSingleObject(_show_event, 5000) == 0  # WAIT_OBJECT_0
+            else:
+                keeper_stop.wait(5.0)
+            if keeper_stop.is_set():
+                break
+            try:
+                if not icon_registered():
+                    icon._show()
+                    refresh()
+                    log.warning("Tray icon was missing from the notification area; re-added")
+                if poked:
+                    log.info("Second launch detected; showing where the icon is")
+                    icon.notify("Already running - the icon is here in the notification area.", "DDJ Bridge")
+            except Exception as exc:  # noqa: BLE001 - never let the keeper die
+                log.warning("Tray keeper: %s", exc)
+
     def setup(icon_):
         icon_.visible = True
         refresh()
+        threading.Thread(target=keeper, name="tray-keeper", daemon=True).start()
 
     # The bridge is already running (started in main) - the tray is only a
     # status display, so a tray failure must never take the bridge down.
-    icon.run(setup=setup)
+    try:
+        icon.run(setup=setup)
+    finally:
+        keeper_stop.set()
 
 
 def _say(msg: str) -> None:
@@ -1274,15 +1313,25 @@ def run_monitor(cfg: dict) -> None:
 # Entry point
 # --------------------------------------------------------------------------- #
 _mutex_handle = None
+_show_event = None  # named event: a second launch asks the running one to show its icon
 
 
 def single_instance() -> bool:
-    global _mutex_handle
+    """True for the first instance. A later launch pokes the first and returns False."""
+    global _mutex_handle, _show_event
     if os.name != "nt":
         return True
     k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateEventW.restype = ctypes.c_void_p
+    k32.SetEvent.argtypes = [ctypes.c_void_p]
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     _mutex_handle = k32.CreateMutexW(None, False, f"Local\\{APP_NAME}")
-    return k32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    first = k32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    _show_event = k32.CreateEventW(None, False, False, f"Local\\{APP_NAME}-show")  # auto-reset
+    if not first and _show_event:
+        k32.SetEvent(_show_event)
+    return first
 
 
 def setup_logging(console: bool) -> None:
@@ -1291,6 +1340,9 @@ def setup_logging(console: bool) -> None:
     fh = logging.handlers.RotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
     fh.setFormatter(fmt)
     log.addHandler(fh)
+    # pystray swallows its own errors into this logger; without a handler
+    # they vanish in the windowed build.
+    logging.getLogger("pystray").addHandler(fh)
     if console and sys.stdout is not None:
         sh = logging.StreamHandler(sys.stdout)
         sh.setFormatter(fmt)
@@ -1308,7 +1360,10 @@ def main(argv=None) -> int:
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     args = ap.parse_args(argv)
     try:
-        BOOT_LOG.write_text("")  # one boot per file
+        # Keep earlier launches (a second launch must not erase the running
+        # instance's start-up record); just stop the file growing forever.
+        if BOOT_LOG.exists() and BOOT_LOG.stat().st_size > 64_000:
+            BOOT_LOG.write_text("")
     except OSError:
         pass
     _crumb(f"main v{APP_VERSION} argv={sys.argv[1:]} frozen={getattr(sys, 'frozen', False)} "
@@ -1337,8 +1392,8 @@ def main(argv=None) -> int:
         return 1 if w.last_error else 0
 
     if not single_instance():
-        log.warning("Another instance is already running; exiting")
-        _crumb("another instance holds the mutex; exiting")
+        log.warning("Another instance is already running; asked it to show its tray icon, exiting")
+        _crumb("another instance holds the mutex; poked it, exiting")
         return 0
     _crumb("single instance ok")
 
@@ -1358,6 +1413,11 @@ def main(argv=None) -> int:
             _crumb("tray failed: " + repr(exc))
             run_console(bridge)
         else:
+            # Quit was chosen. Never linger half-stopped: if shutdown stalls
+            # (a MIDI driver can block on close), end the process anyway.
+            killer = threading.Timer(8.0, lambda: os._exit(0))
+            killer.daemon = True
+            killer.start()
             bridge.stop()
     return 0
 

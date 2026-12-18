@@ -209,8 +209,13 @@ GitHub Actions and attach them to the release.
   `midi_port_match`).
 - **A knob does nothing / wrong knob** — tray → *MIDI learn* → pick the
   control → turn it. Saved instantly.
-- **No tray icon but the log says active** — the bridge is running headless
-  (the tray is best-effort). Quit via Task Manager.
+- **No tray icon although it's running** — Windows can drop a tray icon
+  when the taskbar is rebuilt (explorer restart, ExplorerPatcher, display
+  changes). Since v1.7.1 the bridge checks every few seconds and puts its
+  icon back by itself, and launching `DDJBridge.exe` again makes the running
+  copy re-show its icon with a balloon saying where it is. If the log says
+  *running headless*, the tray could not start at all; quit via Task Manager
+  and start it again.
 - **Clicks on fast knob moves** — lower `max_db_step_per_tick`.
 - **Config edited but ignored** — it must be UTF-8; the log will say
   "Config unreadable" if it isn't valid JSON.
